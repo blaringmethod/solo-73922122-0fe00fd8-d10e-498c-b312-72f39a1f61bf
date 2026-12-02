@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 import os
 import sqlite3
 from contextlib import asynccontextmanager
@@ -25,6 +26,8 @@ async def lifespan(app: FastAPI):
     conn = database.connect(path)
     database.init_db(conn)
     seeded = seed.seed_if_empty(conn)
+    # 载入线路与占段索引：之后单笔前移只查车头附近与别车占段，不再读整张段表。
+    service.rebuild_index(conn)
     app.state.db = conn
     app.state.seeded = seeded
     try:
@@ -56,7 +59,10 @@ def health():
 
 @app.get("/state", response_model=StateOut, tags="调车", summary="查询环线与各车占段")
 def state(conn: sqlite3.Connection = Depends(get_conn)):
-    return service.get_state(conn)
+    try:
+        return service.get_state(conn)
+    except database.ShuntError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
 
 
 @app.post(
@@ -75,6 +81,8 @@ async def move_train(
             status_code=400,
             detail="路径车号与请求体 train_id 不一致",
         )
+    # 前移（含读车头/占段、写位置与流水、更新索引）全部在服务锁内完成，
+    # 重置也必须经过同一把锁，避免索引与库在并发下短暂不一致。
     try:
         return await service.move(conn, train_id, payload.distance_mm)
     except service.TrainNotFound:
@@ -97,10 +105,16 @@ def journal(limit: int = 100, conn: sqlite3.Connection = Depends(get_conn)):
 
 
 @app.post("/admin/reset", tags=["运维"], summary="清空并重建演示数据（需 ALLOW_RESET=true）")
-def admin_reset(conn: sqlite3.Connection = Depends(get_conn)):
+async def admin_reset(conn: sqlite3.Connection = Depends(get_conn)):
     if not ALLOW_RESET:
         raise HTTPException(status_code=403, detail="重置接口未启用（ALLOW_RESET）")
+    async with service.move_lock:
+        await asyncio.to_thread(_reset_unlocked, conn)
+    return {"status": "reset", "state": await asyncio.to_thread(service.get_state, conn)}
+
+
+def _reset_unlocked(conn: sqlite3.Connection) -> None:
     with database.immediate_tx(conn):
         database.reset(conn)
     seed.seed_if_empty(conn)
-    return {"status": "reset", "state": service.get_state(conn)}
+    service.rebuild_index(conn)
